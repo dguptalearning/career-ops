@@ -234,11 +234,298 @@ function describeFontName(name) {
  * @param {string} html
  * @returns {string}
  */
+function stripCommentScriptRegions(html) {
+  return stripMarkupRegions(html, false);
+}
+
+/**
+ * Like stripCommentScriptRegions, and `<style>` elements go too.
+ * @param {string} html
+ * @returns {string}
+ */
 function stripNonContentRegions(html) {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\b[^>]*>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ');
+  return stripMarkupRegions(html, true);
+}
+
+/**
+ * @param {string} html
+ * @param {boolean} dropStyle
+ * @returns {string}
+ */
+function stripMarkupRegions(html, dropStyle) {
+  const out = [];
+  let cursor = 0;
+  for (const ev of scanMarkup(html)) {
+    if (ev.kind === 'comment' || ev.kind === 'junk' || (ev.kind === 'raw' && (ev.name === 'script' || dropStyle))) {
+      out.push(html.slice(cursor, ev.start), ' ');
+      cursor = ev.end;
+    }
+  }
+  out.push(html.slice(cursor));
+  return out.join('');
+}
+
+const isTagSpace = c => c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
+const COMMENT_END = /--!?>/g;
+// Elements whose content the tokenizer reads as plain text (RCDATA / RAWTEXT),
+// so a "<" inside is not markup. `plaintext` never ends.
+const TEXT_MODE_CLOSE = new Map();
+function textModeClose(name) {
+  let re = TEXT_MODE_CLOSE.get(name);
+  if (!re) {
+    re = new RegExp('</' + name + '(?=[\\t\\n\\f\\r />])', 'gi');
+    TEXT_MODE_CLOSE.set(name, re);
+  }
+  return re;
+}
+const TEXT_MODE_ELEMENTS = new Set(['title', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+
+/**
+ * Read one tag the way the HTML tokenizer does, from just after its name.
+ * Returns the index past the closing `>` and whether the tag is self-closing
+ * (`/>` outside any attribute value), or end -1 when the input ends inside the
+ * tag. A quote opens a value only straight after `=`; a `/` inside an unquoted
+ * value is part of the value; whitespace is the five ASCII characters.
+ * @param {string} html
+ * @param {number} from
+ * @returns {{end:number, selfClosing:boolean}}
+ */
+function scanTag(html, from) {
+  const n = html.length;
+  const BEFORE_NAME = 0, NAME = 1, AFTER_NAME = 2, BEFORE_VALUE = 3, DQ = 4, SQ = 5, UQ = 6, AFTER_Q = 7, SELF = 8;
+  let st = BEFORE_NAME;
+  for (let j = from; j < n; j++) {
+    const c = html.charCodeAt(j);
+    switch (st) {
+      case BEFORE_NAME:
+        if (isTagSpace(c)) break;
+        if (c === 47) st = SELF;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        else st = NAME;
+        break;
+      case NAME:
+        if (isTagSpace(c)) st = AFTER_NAME;
+        else if (c === 47) st = SELF;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        else if (c === 61) st = BEFORE_VALUE;
+        break;
+      case AFTER_NAME:
+        if (isTagSpace(c)) break;
+        if (c === 47) st = SELF;
+        else if (c === 61) st = BEFORE_VALUE;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        else st = NAME;
+        break;
+      case BEFORE_VALUE:
+        if (isTagSpace(c)) break;
+        if (c === 34) st = DQ;
+        else if (c === 39) st = SQ;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        else st = UQ;
+        break;
+      case DQ:
+        if (c === 34) st = AFTER_Q;
+        break;
+      case SQ:
+        if (c === 39) st = AFTER_Q;
+        break;
+      case UQ:
+        if (isTagSpace(c)) st = BEFORE_NAME;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        break;
+      case AFTER_Q:
+        if (isTagSpace(c)) st = BEFORE_NAME;
+        else if (c === 47) st = SELF;
+        else if (c === 62) return { end: j + 1, selfClosing: false };
+        else { st = BEFORE_NAME; j--; }
+        break;
+      default: // SELF: "/" seen
+        if (c === 62) return { end: j + 1, selfClosing: true };
+        st = BEFORE_NAME;
+        j--;
+    }
+  }
+  return { end: -1, selfClosing: false };
+}
+
+/**
+ * End of a `<script>` element's content: the index of its closing tag's `<`,
+ * or -1. Follows the tokenizer's script-data escape states, so a `</script>`
+ * inside `<!-- <script> ... </script> -->` does not end the element.
+ * @param {string} html
+ * @param {number} from
+ * @param {{dash:number}} cache next "-->" seen so far, shared by every script in
+ *   one scan (-2 not looked up, -1 none), so a failed search is never repeated
+ * @returns {number}
+ */
+function scriptEnd(html, from, cache) {
+  const n = html.length;
+  let state = 0; // 0 data, 1 escaped, 2 double escaped
+  let i = from;
+  let lt = html.indexOf('<', i);
+  while (i < n) {
+    if (lt !== -1 && lt < i) lt = html.indexOf('<', i);
+    // "-->" only matters inside an escape, so it is looked up only then.
+    let dash = -1;
+    if (state !== 0) {
+      if (cache.dash !== -1 && cache.dash < i) cache.dash = html.indexOf('-->', i);
+      dash = cache.dash;
+    }
+    // In the tokenizer only "-->" leaves the escaped states (script data escaped
+    // dash dash state); "--!>" closes a comment, not script text.
+    if (dash !== -1 && (lt === -1 || dash < lt)) {
+      state = 0;
+      i = dash + 3;
+      continue;
+    }
+    if (lt === -1) return -1;
+    if (html.startsWith('<!--', lt)) {
+      if (state === 0) state = 1;
+      i = lt + 2; // the dashes may also start a "-->"
+    } else if (matchesTagWord(html, lt + 1, 'script')) {
+      if (state === 1) state = 2;
+      i = lt + 7;
+    } else if (html[lt + 1] === '/' && matchesTagWord(html, lt + 2, 'script')) {
+      if (state !== 2) return lt;
+      state = 1;
+      i = lt + 8;
+    } else {
+      i = lt + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Whether `word` (any case) sits at `at` and is followed by whitespace, "/" or ">".
+ * @param {string} html
+ * @param {number} at
+ * @param {string} word
+ * @returns {boolean}
+ */
+function matchesTagWord(html, at, word) {
+  if (html.slice(at, at + word.length).toLowerCase() !== word) return false;
+  const c = html.charCodeAt(at + word.length);
+  return isTagSpace(c) || c === 47 || c === 62;
+}
+
+/**
+ * One linear pass over the markup, following the HTML tokenizer. Yields:
+ * - `comment`: `<!-- -->`, including `<!-->`, `<!--->` and `--!>` endings;
+ * - `decl`: a bogus comment or declaration (`<!DOCTYPE ...>`, `<!x>`, `<?xml?>`,
+ *   `</>`, `</ x>`, CDATA outside SVG/MathML), which ends at the first ">", or
+ *   at the end of the input when there is none; CDATA inside SVG/MathML runs
+ *   to "]]>";
+ * - `tag`: an ordinary start or end tag (quoted values never end it);
+ * - `raw`: a whole `<script>` or `<style>` element, body included;
+ * - `junk`: a tag the input ends inside, which the browser drops.
+ * `<title>`, `<textarea>`, `<xmp>`, `<iframe>`, `<noembed>` and `<noframes>`
+ * contents are plain text. A "<" before anything else is text. Each position is
+ * read once, so every unfinished form costs the length of the input once.
+ * @param {string} html
+ * @returns {Generator<{kind:'comment'|'decl'|'tag'|'raw'|'junk', start:number, end:number, name?:string, close?:boolean, selfClosing?:boolean, bodyStart?:number, bodyEnd?:number, closed?:boolean}>}
+ */
+function* scanMarkup(html) {
+  const n = html.length;
+  const scriptCache = { dash: -2 };
+  let foreignDepth = 0; // open <svg>/<math> elements: CDATA is only a section there
+  let i = 0;
+  while (i < n) {
+    const idx = html.indexOf('<', i);
+    if (idx === -1) return;
+    const next = html[idx + 1];
+    if (html.startsWith('<!--', idx)) {
+      let end;
+      if (html[idx + 4] === '>') end = idx + 5;
+      else if (html.startsWith('->', idx + 4)) end = idx + 6;
+      else {
+        COMMENT_END.lastIndex = idx + 4;
+        const m = COMMENT_END.exec(html);
+        end = m ? m.index + m[0].length : n;
+      }
+      yield { kind: 'comment', start: idx, end };
+      i = end;
+      continue;
+    }
+    const close = next === '/';
+    if (next === '!' || next === '?' || (close && html[idx + 2] !== undefined && !/[a-zA-Z]/.test(html[idx + 2]))) {
+      let end;
+      if (close && html[idx + 2] === '>') {
+        end = idx + 3;
+      } else if (foreignDepth > 0 && html.startsWith('<![CDATA[', idx)) {
+        const cdataEnd = html.indexOf(']]>', idx + 9);
+        end = cdataEnd === -1 ? n : cdataEnd + 3;
+      } else {
+        const gt = html.indexOf('>', idx + 2);
+        end = gt === -1 ? n : gt + 1;
+      }
+      yield { kind: 'decl', start: idx, end };
+      i = end;
+      continue;
+    }
+    const nameStart = idx + (close ? 2 : 1);
+    const first = html.charCodeAt(nameStart) | 32;
+    if (!(first >= 97 && first <= 122)) { i = idx + 1; continue; }
+    let nameEnd = nameStart + 1;
+    while (nameEnd < n && !isTagSpace(html.charCodeAt(nameEnd)) && html[nameEnd] !== '/' && html[nameEnd] !== '>') nameEnd++;
+    const name = html.slice(nameStart, nameEnd).toLowerCase();
+    const { end, selfClosing } = scanTag(html, nameEnd);
+    if (end === -1) {
+      yield { kind: 'junk', start: idx, end: n };
+      return;
+    }
+    if (!close && (name === 'style' || name === 'script')) {
+      let bodyEnd;
+      if (name === 'script') {
+        bodyEnd = scriptEnd(html, end, scriptCache);
+      } else {
+        const re = /<\/style(?=[\t\n\f\r />])/gi;
+        re.lastIndex = end;
+        const m = re.exec(html);
+        bodyEnd = m ? m.index : -1;
+      }
+      if (bodyEnd === -1) {
+        yield { kind: 'raw', name, start: idx, bodyStart: end, bodyEnd: n, end: n, closed: false };
+        return;
+      }
+      const closeTag = scanTag(html, bodyEnd + 2 + name.length);
+      const rawEnd = closeTag.end === -1 ? n : closeTag.end;
+      yield { kind: 'raw', name, start: idx, bodyStart: end, bodyEnd, end: rawEnd, closed: true };
+      i = rawEnd;
+      continue;
+    }
+    if (name === 'svg' || name === 'math') {
+      if (close) foreignDepth = Math.max(0, foreignDepth - 1);
+      else if (!selfClosing) foreignDepth++;
+    }
+    yield { kind: 'tag', start: idx, end, name, close, selfClosing };
+    i = end;
+    if (!close && TEXT_MODE_ELEMENTS.has(name) && !selfClosing) {
+      if (name === 'plaintext') return;
+      const re = textModeClose(name);
+      re.lastIndex = end;
+      const m = re.exec(html);
+      if (!m) return; // the rest is text
+      i = m.index;
+    }
+  }
+}
+
+/**
+ * The markup with every tag replaced by a space.
+ * @param {string} html
+ * @returns {string}
+ */
+function replaceTagsWithSpace(html) {
+  const out = [];
+  let cursor = 0;
+  for (const ev of scanMarkup(html)) {
+    if (ev.kind === 'comment') continue;
+    out.push(html.slice(cursor, ev.start), ' ');
+    cursor = ev.end;
+  }
+  out.push(html.slice(cursor));
+  return out.join('');
 }
 
 /**
@@ -252,7 +539,7 @@ function extractVisibleText(html) {
   // decodeEntities is one pass, so "&amp;lt;" stays the text "&lt;". All of them
   // matter here: build-cv-html writes every apostrophe as &#39;, so a keyword
   // like "Master's degree" read as missing from a CV that says it.
-  return collapse(decodeEntities(stripNonContentRegions(html).replace(/<\/?[a-zA-Z][^>]*>/g, ' ')));
+  return collapse(decodeEntities(replaceTagsWithSpace(stripNonContentRegions(html))));
 }
 
 /**
@@ -300,13 +587,33 @@ function linkContacts(html) {
  * @param {string} blob
  * @returns {boolean}
  */
-function hasMultiColumn(blob) {
-  const count = blob.match(/column-count\s*:\s*(\d+)/i);
-  if (count && Number(count[1]) >= 2) return true;
-  for (const m of blob.matchAll(/\bcolumns\s*:\s*([^;{}]+)/gi)) {
-    for (const token of m[1].trim().split(/\s+/)) {
+function parseCssDeclaration(decl) {
+  const colon = decl.indexOf(':');
+  if (colon === -1) return null;
+  const prop = cssTrim(decl.slice(0, colon)).toLowerCase();
+  if (!prop) return null;
+  const rawVal = cssTrim(decl.slice(colon + 1));
+  const val = rawVal.replace(/[ \t\n\f\r]*![ \t\n\f\r]*important[ \t\n\f\r]*$/i, '');
+  return { prop, val };
+}
+
+function isMultiColumnDecl({ prop, val }) {
+  if (prop === 'column-count') {
+    const clean = cssTrim(val);
+    return /^\d+$/.test(clean) && Number(clean) >= 2;
+  }
+  if (prop === 'columns') {
+    for (const token of cssTrim(val).split(/[ \t\n\f\r]+/)) {
       if (/^\d+$/.test(token) && Number(token) >= 2) return true;
     }
+  }
+  return false;
+}
+
+function hasMultiColumn(blob, blocks = false) {
+  for (const raw of cssDeclarations(blob, { blocks })) {
+    const parsed = parseCssDeclaration(raw);
+    if (parsed && isMultiColumnDecl(parsed)) return true;
   }
   return false;
 }
@@ -316,8 +623,50 @@ function hasMultiColumn(blob) {
  * @param {string} html
  * @returns {string}
  */
+/**
+ * The markup with every `<style>` element's contents removed.
+ * @param {string} html
+ * @returns {string}
+ */
+function stripStyleBodies(html) {
+  let out = '';
+  let cursor = 0;
+  for (const blk of scanStyleBlocks(html)) {
+    out += html.slice(cursor, blk.bodyStart) + html.slice(blk.bodyEnd, blk.end);
+    cursor = blk.end;
+  }
+  return out + html.slice(cursor);
+}
+
+/**
+ * Locate each real `<style>` element. Walks the markup tag by tag, so a
+ * `<style>` or `</style>` written inside a quoted attribute value or a comment
+ * is skipped instead of being taken as a stylesheet boundary.
+ * @param {string} html
+ * @returns {{bodyStart:number, bodyEnd:number, end:number}[]}
+ */
+function scanStyleBlocks(html) {
+  const blocks = [];
+  for (const ev of scanMarkup(html)) {
+    if (ev.kind === 'raw' && ev.name === 'style' && ev.closed) {
+      blocks.push({ bodyStart: ev.bodyStart, bodyEnd: ev.bodyEnd, end: ev.end });
+    }
+  }
+  return blocks;
+}
+
 function extractStyleText(html) {
-  return [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => m[1]).join('\n');
+  return extractStyleBodies(html).join('\n');
+}
+
+/**
+ * Each `<style>` body on its own, so an unfinished comment in one stylesheet
+ * cannot swallow the next one.
+ * @param {string} html
+ * @returns {string[]}
+ */
+function extractStyleBodies(html) {
+  return scanStyleBlocks(html).map(blk => html.slice(blk.bodyStart, blk.bodyEnd));
 }
 
 /**
@@ -370,7 +719,7 @@ const URL_TAIL_BREAK = /[\w\u0080-\uffff-]/;
  * @param {string} style
  * @returns {string[]}
  */
-function cssDeclarations(style) {
+function cssDeclarations(style, { blocks = false } = {}) {
   const declarations = [];
   // Characters are compared as UTF-16 code units, not as one-character strings.
   // `style[i]` allocates a fresh string per position; on the 400,000-character
@@ -411,7 +760,12 @@ function cssDeclarations(style) {
       start = i + 1;
       continue;
     }
-    if (c === SEMICOLON && depth === 0) {
+    if (blocks && c === LBRACE && depth === 0) {
+      parts = null;
+      start = i + 1;
+      continue;
+    }
+    if ((c === SEMICOLON || (blocks && c === RBRACE)) && depth === 0) {
       if (parts === null) {
         declarations.push(style.slice(start, i));
       } else {
@@ -468,13 +822,119 @@ function cssDeclarations(style) {
  * @param {string} html
  * @returns {string[]}
  */
-function extractHeadings(html) {
-  const out = [];
-  for (const m of html.matchAll(/<[^>]*class\s*=\s*"[^"]*\bsection-title\b[^"]*"[^>]*>([\s\S]*?)<\//gi)) {
-    out.push(stripInline(m[1]));
+// Tags that end an open <p> without an explicit </p> (the HTML parser closes
+// the paragraph at the next block boundary; cv-templates.mjs models the same).
+const P_CLOSERS = new Set([
+  'p', 'div', 'section', 'article', 'aside', 'header', 'footer', 'main', 'nav', 'address', 'blockquote', 'pre',
+  'ul', 'ol', 'li', 'dl', 'dd', 'dt', 'table', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'form', 'fieldset',
+  'figure', 'figcaption', 'hr', 'details', 'summary', 'menu', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'body', 'html',
+]);
+
+/**
+ * The text of every `.section-title` element, found in ONE pass over the tags.
+ * Opening and closing tags are matched per tag name, and an open `<p>` ends at
+ * the next block boundary. Text between tags is collected once, so a deeply
+ * nested run of headings costs the size of its text, not its depth squared.
+ * @param {string} contentHtml
+ * @returns {string[]}
+ */
+function sectionTitleTexts(contentHtml) {
+  // A tag starts with `<` or `</` and a letter; any other `<` is text ("< 10 years").
+  // pieces[k] is the text before tag k; pieces[tags.length] is the tail.
+  const pieces = [];
+  const tags = [];
+  let last = 0;
+  for (const ev of scanMarkup(contentHtml)) {
+    if (ev.kind !== 'tag') continue;
+    pieces.push(contentHtml.slice(last, ev.start));
+    tags.push({ index: ev.start, text: contentHtml.slice(ev.start, ev.end) });
+    last = ev.end;
   }
-  for (const m of html.matchAll(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/gi)) {
-    out.push(stripInline(m[1]));
+  pieces.push(contentHtml.slice(last));
+  const stacks = new Map(); // tag name -> open entries, innermost last
+  const spans = [];         // { tag, open, k0, k1, order } k0/k1: tag indexes bounding the body
+  const headingOpens = [];  // { tag, order, matched }
+  let openP = null;
+  const finishP = (k1) => {
+    if (!openP) return;
+    if (openP.entry) { openP.entry.matched = true; spans.push({ tag: 'p', k0: openP.entry.k0, k1, order: openP.entry.order }); }
+    openP = null;
+  };
+  for (let k = 0; k < tags.length; k++) {
+    const t = tags[k].text;
+    const nm = /^<(\/?)([a-z][a-z0-9]*)/i.exec(t);
+    if (!nm) continue;
+    const closing = nm[1] === '/';
+    const name = nm[2].toLowerCase();
+    const after = t.charCodeAt(nm[0].length);
+    const delimOpen = after === 0x3e || isCssSpaceCode(after) || after === 0x2f;
+    const delimClose = after === 0x3e || isCssSpaceCode(after);
+    if (P_CLOSERS.has(name) && (closing ? delimClose : delimOpen) && name !== 'p' && openP) finishP(k);
+    if (closing) {
+      if (!delimClose) continue;
+      if (name === 'p') { finishP(k); continue; }
+      const st = stacks.get(name);
+      if (st && st.length) {
+        const e = st.pop();
+        if (e.heading) { e.matched = true; spans.push({ tag: name, k0: e.k0, k1: k, order: e.order }); }
+      }
+      continue;
+    }
+    if (!delimOpen && !/^<[a-z][a-z0-9]*\b/i.test(t)) continue;
+    const classMatch = t.match(/(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i);
+    const classes = classMatch ? (classMatch[1] ?? classMatch[2] ?? classMatch[3] ?? '') : '';
+    const heading = Boolean(classMatch) && /(?:^|\s)section-title(?:\s|$)/.test(classes);
+    const entry = { heading, k0: k + 1, order: headingOpens.length, matched: false };
+    if (heading) headingOpens.push({ tag: name, order: entry.order, entry });
+    if (name === 'p') {
+      finishP(k);
+      if (delimOpen) openP = { entry: heading ? entry : null };
+      continue;
+    }
+    if (!delimOpen) continue;
+    if (!stacks.has(name)) stacks.set(name, []);
+    stacks.get(name).push(entry);
+  }
+  // EOF closes an open paragraph, as the HTML parser does.
+  finishP(tags.length);
+  // A heading whose tag never closes hides itself and every later heading of
+  // the same tag name (the old per-tag "unclosed" rule).
+  const firstUnclosed = new Map();
+  for (const h of headingOpens) {
+    if (!h.entry.matched && !firstUnclosed.has(h.tag)) firstUnclosed.set(h.tag, h.order);
+  }
+  spans.sort((x, y) => x.order - y.order);
+  const nonEmpty = [];
+  for (let q = 0; q < pieces.length; q++) if (pieces[q].trim() !== '') nonEmpty.push(q);
+  const out = [];
+  for (const sp of spans) {
+    const cut = firstUnclosed.get(sp.tag);
+    if (cut !== undefined && sp.order >= cut) continue;
+    // Text pieces k0..k1 with a space where each tag was (stripInline's rule).
+    // Only non-empty pieces are joined (found by binary search), so empty
+    // nesting levels add nothing; collapse() erases the extra spaces anyway.
+    let lo = 0, hi = nonEmpty.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (nonEmpty[mid] < sp.k0) lo = mid + 1; else hi = mid; }
+    const parts = [];
+    for (let q = lo; q < nonEmpty.length && nonEmpty[q] <= sp.k1; q++) parts.push(pieces[nonEmpty[q]]);
+    out.push(stripInline(parts.join(' ')));
+  }
+  return out;
+}
+
+function extractHeadings(html) {
+  const contentHtml = stripNonContentRegions(html);
+  const out = [...sectionTitleTexts(contentHtml)];
+  // Generic <h1>-<h6>: each open heading tag pairs with the next `</hN>`. One
+  // forward pass over the tags, so an unclosed run of headings stays linear.
+  const hTags = [...scanMarkup(contentHtml)].filter(ev => ev.kind === 'tag' && /^h[1-6]$/.test(ev.name));
+  for (let k = 0; k < hTags.length; k++) {
+    if (hTags[k].close) continue;
+    let c = k + 1;
+    while (c < hTags.length && !(hTags[c].close && /^<\/h[1-6]>$/i.test(contentHtml.slice(hTags[c].start, hTags[c].end)))) c++;
+    if (c >= hTags.length) break;
+    out.push(stripInline(contentHtml.slice(hTags[k].end, hTags[c].start)));
+    k = c;
   }
   // Folded to ASCII, because the patterns matched against these are ASCII by
   // construction. Without it `Compétences` never matches `competenc` and
@@ -545,12 +1005,17 @@ const CHECK_SCOPE = {
  * @returns {{score:number, grade:string, issues:{id:string,scope:'structural'|'content',severity:string,message:string}[], keywordCoverage:null|{total:number,found:number,percent:number,missing:string[]}}}
  */
 function auditAts(html, opts = {}) {
-  const text = extractVisibleText(html);
-  const css = extractStyleText(html);
-  const inlineStyles = extractInlineStyles(html);
-  // Every place a CSS declaration can live, so equivalent evasions are caught
-  // whether the rule sits in a <style> block or an inline style attribute.
-  const styleBlobs = [css, ...inlineStyles];
+  const htmlNoCS = stripCommentScriptRegions(html);
+  const contentHtml = stripNonContentRegions(htmlNoCS);
+  const text = extractVisibleText(htmlNoCS);
+  const css = extractStyleText(htmlNoCS);
+  // Stylesheet bodies are CSS, not markup: a `style="…"` inside a CSS comment is not a rendered span.
+  const inlineStyles = extractInlineStyles(stripStyleBodies(htmlNoCS));
+  const cssParsedDecls = extractStyleBodies(htmlNoCS)
+    .flatMap(body => cssDeclarations(body, { blocks: true }))
+    .map(parseCssDeclaration).filter(Boolean);
+  const inlineParsedLists = inlineStyles.map(s => cssDeclarations(s).map(parseCssDeclaration).filter(Boolean));
+  const allParsedDecls = [...cssParsedDecls, ...inlineParsedLists.flat()];
   const issues = [];
   let score = 0;
 
@@ -564,7 +1029,7 @@ function auditAts(html, opts = {}) {
   }
 
   // 2. Standard section headings.
-  const headingBlob = extractHeadings(html).join(' | ');
+  const headingBlob = extractHeadings(contentHtml).join(' | ');
   // Matched against BOTH the raw heading and its ASCII fold (extractHeadings
   // emits each). The Latin terms are therefore written unaccented: `competenc`
   // catches Competences, Competências and Competenze via the fold, so only
@@ -666,11 +1131,11 @@ function auditAts(html, opts = {}) {
   // so it is deliberately NOT stripped (doing so would false-positive every
   // shipped CV). This warning therefore targets hand-authored / alternate HTML
   // that puts contact details inside real <header>/<footer> tags.
-  const bodyOnlyHtml = html
+  const bodyOnlyHtml = contentHtml
     .replace(/<header\b[\s\S]*?<\/header>/gi, ' ')
     .replace(/<footer\b[\s\S]*?<\/footer>/gi, ' ');
   const bodyText = extractVisibleText(bodyOnlyHtml);
-  const links = linkContacts(html);
+  const links = linkContacts(contentHtml);
   const bodyLinks = linkContacts(bodyOnlyHtml);
   const hasEmail = EMAIL_RE.test(text) || links.email;
   const emailInBody = EMAIL_RE.test(bodyText) || bodyLinks.email;
@@ -693,10 +1158,11 @@ function auditAts(html, opts = {}) {
   // not reorder content, so it is deliberately NOT flagged (the template's
   // definition-list-style certifications block uses it and parses fine).
   let layout = WEIGHTS.layout;
-  const tableTags = (html.match(/<table\b/gi) || []).length;
-  const multiColumn = styleBlobs.some(hasMultiColumn);
-  const absPos = (css.match(/position\s*:\s*absolute/gi) || []).length
-    + inlineStyles.filter(s => /position\s*:\s*absolute/i.test(s)).length;
+  const contentTags = [...scanMarkup(contentHtml)].filter(ev => ev.kind === 'tag' && !ev.close);
+  const tableTags = contentTags.filter(ev => ev.name === 'table').length;
+  const multiColumn = allParsedDecls.some(isMultiColumnDecl);
+  const absPos = cssParsedDecls.filter(d => d.prop === 'position' && /^absolute$/i.test(cssTrim(d.val))).length
+    + inlineParsedLists.filter(list => list.some(d => d.prop === 'position' && /^absolute$/i.test(cssTrim(d.val)))).length;
   if (tableTags > 0) {
     layout -= 12;
     add('layout-tables', 'critical', `Found ${tableTags} <table> element(s). Table-based layouts scramble the reading order ATS extractors follow; use a single-column flow.`);
@@ -718,7 +1184,7 @@ function auditAts(html, opts = {}) {
   // documents its photo slot with the literal text "<img> is emitted" in a CSS
   // comment, which the raw scan counted as a rendered image and docked every CV
   // built from the base template 5 points for.
-  const imgs = [...stripNonContentRegions(html).matchAll(/<img\b[^>]*>/gi)].map(m => m[0]);
+  const imgs = contentTags.filter(ev => ev.name === 'img').map(ev => contentHtml.slice(ev.start, ev.end));
   const contentImgs = imgs.filter(tag => !/class\s*=\s*(?:"[^"]*\bcv-photo\b[^"]*"|'[^']*\bcv-photo\b[^']*')/i.test(tag));
   if (contentImgs.length > 0 && text.length < TEXT_LOW_WITH_IMG) {
     imageScore = 0;
@@ -732,11 +1198,10 @@ function auditAts(html, opts = {}) {
   // 6. Standard, embeddable fonts. Scan both <style> blocks and inline styles so
   // an inline font-family is scored the same as one in a stylesheet.
   const families = new Set();
-  for (const blob of styleBlobs) {
-    for (const m of blob.matchAll(/font-family\s*:\s*([^;{}]+)/gi)) {
-      for (const fam of parseFontFamilies(m[1])) {
-        if (!GENERIC_FAMILIES.has(fam)) families.add(fam);
-      }
+  for (const { prop, val } of allParsedDecls) {
+    if (prop !== 'font-family' && !(prop.startsWith('--') && prop.endsWith('font-family'))) continue;
+    for (const fam of parseFontFamilies(val)) {
+      if (!GENERIC_FAMILIES.has(fam)) families.add(fam);
     }
   }
   const unsafeFonts = [...families].filter(f => !ATS_SAFE_FONTS.has(f));
@@ -748,7 +1213,7 @@ function auditAts(html, opts = {}) {
   }
 
   // 7. UTF-8 declared.
-  if (/<meta[^>]*charset\s*=\s*["']?\s*utf-8/i.test(html)) {
+  if (contentTags.some(ev => ev.name === 'meta' && /charset\s*=\s*["']?\s*utf-8/i.test(contentHtml.slice(ev.start, ev.end)))) {
     score += WEIGHTS.charset;
   } else {
     add('charset', 'warning', 'No <meta charset="utf-8"> declared. Declare UTF-8 so accented characters and symbols survive ATS text extraction.');
@@ -757,9 +1222,9 @@ function auditAts(html, opts = {}) {
   // 8. No hidden text / keyword stuffing. display:none / visibility:hidden /
   // font-size:0 are scanned across both <style> blocks and inline styles.
   const hiddenSignals = [];
-  if (styleBlobs.some(s => /display\s*:\s*none/i.test(s))) hiddenSignals.push('display:none');
-  if (styleBlobs.some(s => /visibility\s*:\s*hidden/i.test(s))) hiddenSignals.push('visibility:hidden');
-  if (styleBlobs.some(s => /font-size\s*:\s*0(?:px|pt|em|rem|%)?\b/i.test(s))) hiddenSignals.push('font-size:0');
+  if (allParsedDecls.some(d => d.prop === 'display' && /^none$/i.test(cssTrim(d.val)))) hiddenSignals.push('display:none');
+  if (allParsedDecls.some(d => d.prop === 'visibility' && /^hidden$/i.test(cssTrim(d.val)))) hiddenSignals.push('visibility:hidden');
+  if (allParsedDecls.some(d => d.prop === 'font-size' && /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:[a-z%]+)?$/i.test(cssTrim(d.val)))) hiddenSignals.push('font-size:0');
   // White text is checked on INLINE styles only, by design: a white color in a
   // <style> block is overwhelmingly legitimate (white-on-colored badges, section
   // headers, the header gradient), so scanning stylesheets for it would flag
